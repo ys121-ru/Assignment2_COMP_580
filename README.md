@@ -1,156 +1,99 @@
-# COMP 480/580 — Assignment 2: MinHash for Efficient Agent Trajectories
+# COMP 480/580 Assignment 2: MinHash for Efficient Agent Trajectories
 
-In this assignment, you will explore whether **MinHash** can improve the efficiency of an AI agent by identifying and reusing previously processed information without compromising task correctness.
+Yu-Ching Shen
 
-The goal is simple:
+This repository adds MinHash-based reuse to the [Spartacus](https://github.com/sahiljoshi515/Spartacus)
+agent on the ten Assignment 2 datasets. The harness, datasets and verifiers are unchanged.
 
-> **Use MinHash to reduce redundant agent computation, tool calls, input-token usage, and task completion time while preserving verified task accuracy.**
+## Files
 
-You will use this repository and the [Spartacus agentic harness](https://github.com/sahiljoshi515/Spartacus). The tasks, evaluation datasets, and verifiers are already provided.
+| File | What it does |
+|---|---|
+| `minhash.py` | Three-word shingles, 128 MurmurHash3 hash functions (seeds 0–127), estimated Jaccard, and LSH banding (32 bands × 4 rows). |
+| `policy.py` | Task-level reuse: before the agent runs, look up a verified answer for an equivalent earlier task. |
+| `content.py` | Content-level reuse: replace a near-duplicate tool output with the exact line differences from an earlier one. |
+| `run.py` | Runs one dataset under one configuration and writes per-task metrics. |
+| `summarize.py` | Collects all results into one table (`results/summary.csv`). |
 
-## Repository Structure
+## Method
 
-Each dataset follows this structure:
+**Task-level reuse (`policy.py`).** History records (and later, every agent answer that passed the
+verifier) are indexed by the MinHash signature of the dataset's similarity text (the
+`text_for_similarity` field in each `MANIFEST.json`). For an incoming task, LSH returns candidates,
+and an answer is reused only if both hold:
 
-```text
-datasets/<dataset_name>/
-├── env/
-│   ├── INSTRUCTIONS.md
-│   ├── history.jsonl
-│   └── incoming/
-│       ├── <task_id>.json
-│       └── ...
-├── hidden/
-│   └── labels.json
-├── verify.py
-├── README.md
-└── MANIFEST.json
+1. estimated Jaccard ≥ threshold (default 0.8), and
+2. the key fields match after normalisation, following the "Validation" section of each
+   dataset's `INSTRUCTIONS.md`:
+
+| Dataset | Fields that must match |
+|---|---|
+| tickets | product, error code, platform |
+| bugs | exception, top frame, version series (major.minor) |
+| docs | identifier in the title and status class in the body |
+| citations | DOI, title, authors (in order), venue, year |
+| hosts, configs, code, threads, revisions, logs | scenario, kind, target |
+
+Similarity alone is not enough: hard negatives look almost the same but have a different answer.
+When in doubt the policy declines, which costs only an agent run, never accuracy.
+`hidden/` is never read by `policy.py` or `content.py`.
+
+**Content-level reuse (`content.py`).** The `read_file`, `grep` and `bash` tools are replaced (through
+`Harness(extra_tools=...)`, with no change to Spartacus) by wrappers that pass each output through
+`process()`:
+
+1. Outputs under 500 characters are returned unchanged.
+2. The output's signature (digits masked, so changed numbers don't hide a near-duplicate) is
+   looked up in LSH among earlier outputs of the same task that the model saw in full.
+3. For the most similar one (estimated Jaccard ≥ 0.7), `difflib` computes the exact changed, added
+   and removed lines. If that `[reuse]` message is under 50% of the original, it is sent instead;
+   otherwise the original output is sent.
+
+Every differing line is kept verbatim, so numbers, identifiers and configuration values are
+preserved. Diffs are only made against outputs sent in full, so the model never has to chain
+two diffs.
+
+## Setup
+
+Linux, macOS or WSL (the agent's `bash` tool needs a Unix shell). Python 3.9+.
+
+```sh
+git clone https://github.com/sahiljoshi515/Spartacus
+pip install -e Spartacus mmh3
+mkdir -p ~/.config/spartacus
+echo "GEMINI_API_KEY=<your key>" > ~/.config/spartacus/env
 ```
 
-- `env/INSTRUCTIONS.md` contains the dataset-specific task instructions.
-- `env/history.jsonl` contains previously completed tasks and their verified answers.
-- `env/incoming/` contains new tasks the agent must solve.
-- `verify.py` deterministically checks whether the generated `answer.json` is correct.
-- `hidden/` contains ground-truth information for evaluation. **Neither the agent nor your MinHash implementation may access it to determine answers. We will check this during grading!**
+## Reproducing the experiments
 
-The agent may use tools such as `read_file`, `grep`, `list_files`, and `bash` to solve each task. Its output must follow the dataset-specific `answer.json` format; different datasets may require different fields.
+All commands run from the repository root. Model: `gemini-3.5-flash-lite`, the same prompt for all
+configurations, at most 30 turns per task.
 
-## Datasets
+```sh
+# one dataset, one configuration (baseline | task | content | both)
+python3 run.py --dataset tickets --config baseline
 
-There are **10 datasets**, divided into two categories:
+# all experiments
+for d in tickets bugs docs citations hosts configs code logs; do
+  for c in baseline task content both; do
+    python3 run.py --dataset $d --config $c
+  done
+done
 
-**Record-based datasets** focus primarily on identifying previously solved tasks and safely reusing their answers:
+# results table
+python3 summarize.py
+```
 
-- `tickets` — technical support resolutions.
-- `bugs` — software components and root causes.
-- `docs` — document classification and duplicate identification.
-- `citations` — bibliographic verification.
+- `--limit N` runs only the first N tasks (for a quick test).
+- Tasks run in stream order (`seq`), so a task can reuse the verified answer of an earlier task.
+- If the API fails (for example a quota limit), `run.py` stops instead of recording a fake failure;
+  rerun that configuration.
 
-**Corpus-based datasets** also contain related files that may produce repeated or near-duplicate tool outputs:
+Each run writes `results/<dataset>/<config>.jsonl`, one line per task: `pass`, `reused`,
+`tool_calls`, `requests`, `input_tokens`, `output_tokens`, `seconds` (end to end, including
+MinHash), `lookup_s` (task-reuse overhead) and `content_s` (content-reuse overhead).
 
-- `hosts` — host inventory snapshots.
-- `configs` — configuration differences across environments.
-- `code` — similar source-code files and implementation errors.
-- `threads` — email conversations.
-- `revisions` — document version changes.
-- `logs` — system logs and incidents.
+## Randomness
 
-For the experimental evaluation, **use 8 datasets of your choice** from the 10 provided, and identify them in your report.
-
-## Task
-
-First, establish a **baseline** by running the original agent on the tasks without MinHash-based optimizations. The agent should use the provided instructions and tools, produce `answer.json`, and be evaluated by the corresponding `verify.py`.
-
-Next, implement two MinHash-based optimizations:
-
-### 1. Implement MinHash and LSH (`minhash.py`)
-
-Implement a MinHash-based similarity search method using **three-word shingles** and **128 hash functions**.
-
-For a set of shingles, each MinHash signature component records the minimum hash value under one hash function. The fraction of matching components between two signatures estimates their Jaccard similarity:
-
-$J(A,B) = \frac{|A \cap B|}{|A \cup B|}.$
-
-Use **locality-sensitive hashing (LSH)** to efficiently retrieve potentially similar items. You may use standard hashing libraries, but **you must implement the MinHash logic yourself**.
-
-### 2. Task-Level Reuse (`policy.py`)
-
-Before invoking the agent, compare an incoming task against previously verified tasks using your MinHash-based search method.
-
-- If a sufficiently similar **and valid** match is found, reuse its verified answer without invoking the agent.
-- Otherwise, execute the agent normally.
-- Index newly generated answers **only after successful verification**.
-
-Your method must distinguish genuine duplicates from **hard negatives**: tasks that look similar but require different answers. High MinHash similarity alone does not guarantee that answer reuse is safe.
-
-### 3. Content-Level Reuse (`content.py`)
-
-During agent execution, identify repeated or near-duplicate outputs returned by tools. Instead of repeatedly passing similar content to the model, reuse previously observed information and provide **only the exact differences** when this is safe and useful.
-
-Your implementation must preserve answer-critical information, including **numerical values, identifiers, and configuration changes**. If reuse is unsafe or provides insufficient savings, return the **original tool output**.
-
-You should ideally implement these optimizations in just the three Python files above. **The provided agentic harness, datasets, and verifiers should remain unchanged.**
-
-## Experiments
-
-Evaluate these **four configurations** on the same tasks:
-
-1. **Baseline:** Original agent without MinHash.
-2. **Task-level reuse only.**
-3. **Content-level reuse only.**
-4. **Combined reuse:** Both task-level and content-level reuse.
-
-Use the **same model, prompts, tasks, and execution settings** for a fair comparison. Report the following metrics:
-
-- **Task accuracy:** Percentage of tasks that pass the deterministic verifier.
-- **Tool calls:** Number of tool calls made by the agent.
-- **Model requests:** Number of model invocations.
-- **Input-token usage:** Total input tokens processed by the model.
-- **Total completion time:** End-to-end time per task or evaluation run, **including MinHash lookup and content-processing overhead**.
-
-Present appropriate **plots or tables** that demonstrate the trade-off between efficiency and correctness. Useful analyses include accuracy versus token savings, the effect of similarity thresholds, performance across datasets, and MinHash overhead versus time saved.
-
-**The goal is not simply to maximize reuse:** An incorrect answer caused by unsafe reuse is a failure, even if it reduces token usage or tool calls.
-
-## Questions to Answer in Your Report
-
-1. **When is task reuse beneficial?** Which tasks are most suitable for MinHash-based reuse, and when can a duplicate eliminate agent execution entirely?
-2. **Is high similarity sufficient for safe reuse?** Give an example of a hard negative and explain how your method avoids reusing the wrong answer.
-3. **How does the similarity threshold affect performance?** Discuss the trade-off between detecting more duplicates and incorrectly matching hard negatives. Is one threshold appropriate for every dataset?
-4. **When is content-level reuse effective?** Identify a dataset where it reduces token usage and explain why it may help less on another dataset.
-5. **Which optimization is more valuable?** Compare task-level and content-level reuse in accuracy, token savings, tool calls, and completion time. When would you prefer each one?
-6. **What are the limitations of MinHash for agents?** Discuss when lexical similarity fails to capture task equivalence or when MinHash overhead outweighs the savings. Suggest one improvement.
-
-Use experimental evidence and concrete examples wherever appropriate.
-
-## Reproducibility
-
-Your submitted implementation must reproduce the reported experiments without manual intervention.
-
-- Use fixed random seeds whenever applicable.
-- Include the **exact commands** needed to reproduce your experiments in the report.
-- Ensure your code works with the provided agentic harness and evaluation scripts **without modifying them**.
-- Do not hard-code task answers or access hidden evaluation labels to determine answers.
-
-**We will independently execute your implementation on the provided and additional held-out tasks.**
-
-## Grading (100 Points)
-
-| Component | Points |
-|---|---:|
-| MinHash implementation | 20 |
-| Task-level reuse and correctness | 25 |
-| Content-level reuse and correctness | 25 |
-| Experimental evaluation | 15 |
-| Report and discussion | 10 |
-| Code quality and reproducibility | 5 |
-| **Total** | **100** |
-
-## Submission
-
-Submit:
-
-- A github repository link to your implementation. As specified earlier, you only need to implement 3 files for a successful implementation. We want the code to be minimal and readable.
-- **A short report:** Describe your implementation, identify the 8 datasets evaluated, provide experimental results and plots, answer the six discussion questions, and include the exact commands to reproduce your experiments.
-
-Good luck!
+MinHash uses MurmurHash3 with fixed seeds 0–127, so signatures are identical on every run. The
+only nondeterminism is the model's own output.
