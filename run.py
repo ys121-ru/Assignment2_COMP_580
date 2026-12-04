@@ -26,7 +26,7 @@ sys.path.insert(0, ROOT)
 if os.environ.get("SPARTACUS_HOME"):
     sys.path.insert(0, os.environ["SPARTACUS_HOME"])
 
-from spartacus import Harness  # noqa: E402
+from spartacus import Harness, provider  # noqa: E402
 
 import content  # noqa: E402  (your content.py)
 import policy   # noqa: E402  (your policy.py)
@@ -35,6 +35,33 @@ MODEL = "gemini-3.5-flash-lite"
 PROMPT = ("Follow INSTRUCTIONS.md in this directory. Solve the task in task.json "
           "and write answer.json. Do not write any other file.")
 ENV_FILES = ("INSTRUCTIONS.md", "history.jsonl", "db.json")  # db.json: citations only
+
+
+# --- rate limiting (free tier) -----------------------------------------------------------
+# Wraps provider.complete from the outside (Spartacus itself is unchanged). Time spent
+# waiting is collected in WAITED and subtracted from each task's measured seconds.
+WAITED = [0.0]
+_complete = provider.complete
+_last_call = [0.0]
+
+
+def throttled(min_interval, retries=10, pause=60):
+    def complete(*args, **kwargs):
+        gap = min_interval - (time.perf_counter() - _last_call[0])
+        if gap > 0:                                   # stay under the requests-per-minute cap
+            time.sleep(gap)
+            WAITED[0] += gap
+        for attempt in range(retries):
+            _last_call[0] = time.perf_counter()
+            try:
+                return _complete(*args, **kwargs)
+            except RuntimeError as error:
+                if "HTTP 429" not in str(error) or attempt == retries - 1:
+                    raise                             # not a rate limit, or a daily quota: give up
+                print("  rate limited; waiting %ds (retry %d/%d)" % (pause, attempt + 1, retries - 1))
+                time.sleep(pause)
+                WAITED[0] += pause
+    return complete
 
 
 def load_verifier(dataset):
@@ -106,8 +133,13 @@ def main(argv=None):
     ap.add_argument("--limit", type=int, default=0, help="first N tasks only (0 = all)")
     ap.add_argument("--max-turns", type=int, default=30)
     ap.add_argument("--out", default=os.path.join(ROOT, "results"))
+    ap.add_argument("--rpm", type=float, default=0,
+                    help="max model requests per minute (free tier); 0 = no pacing")
+    ap.add_argument("--fresh", action="store_true",
+                    help="discard this config's earlier results instead of resuming them")
     args = ap.parse_args(argv)
 
+    provider.complete = throttled(60.0 / args.rpm if args.rpm else 0.0)
     env = os.path.join(DATASETS, args.dataset, "env")
     verifier = load_verifier(args.dataset)
     tasks = load_tasks(env)[: args.limit or None]
@@ -117,10 +149,22 @@ def main(argv=None):
 
     os.makedirs(os.path.join(args.out, args.dataset), exist_ok=True)
     out_path = os.path.join(args.out, args.dataset, args.config + ".jsonl")
-    passed = 0
-    with open(out_path, "w") as out:
+    # Resume: keep tasks already recorded (e.g. before a quota stop) and skip them.
+    done = {}
+    if os.path.exists(out_path) and not args.fresh:
+        done = {r["tid"]: r for r in map(json.loads, open(out_path)) if "tid" in r}
+        for task in tasks:  # rebuild the reuse index exactly as the first run had it
+            r = done.get(task["tid"])
+            if reuse and r and r["pass"] and not r["reused"] and r.get("answer") is not None:
+                reuse.add(task, r["answer"])
+        if done:
+            print("resuming: %d tasks already in %s (use --fresh to start over)" % (len(done), out_path))
+    passed = sum(r["pass"] for r in done.values())
+    with open(out_path, "a" if done else "w") as out:
         for i, task in enumerate(tasks, 1):
-            start = time.perf_counter()
+            if task["tid"] in done:
+                continue
+            start, waited0 = time.perf_counter(), WAITED[0]
             row = {"tid": task["tid"], "reused": False, "requests": 0, "tool_calls": 0,
                    "input_tokens": 0, "output_tokens": 0, "lookup_s": 0.0, "content_s": 0.0}
 
@@ -137,17 +181,19 @@ def main(argv=None):
                 shutil.rmtree(work, ignore_errors=True)
                 if "error" in stats:  # quota / network / key problem: not a real FAIL, stop here
                     print("API error on %s, stopping (task not recorded): %s" % (task["tid"], stats["error"]))
-                    print("%d tasks recorded in %s; rerun this config when the API works again."
-                          % (i - 1, out_path))
+                    print("Results so far are kept in %s; rerun the same command later to resume."
+                          % out_path)
                     return
                 row.update(stats)
 
             checks = verifier.grade(task["tid"], answer)  # 3. verify
             row["pass"] = all(ok for ok, _ in checks.values())
+            row["answer"] = answer
             if reuse and row["pass"] and not row["reused"]:
                 reuse.add(task, answer)                 # 4. index only verified answers
 
-            row["seconds"] = time.perf_counter() - start
+            row["wait_s"] = WAITED[0] - waited0           # rate-limit pauses, excluded below
+            row["seconds"] = time.perf_counter() - start - row["wait_s"]
             passed += row["pass"]
             out.write(json.dumps(row) + "\n")
             out.flush()

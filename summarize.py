@@ -36,11 +36,16 @@ def main():
         if not os.path.isdir(folder):
             continue
         dataset, base_tokens = os.path.basename(folder), None
-        for config in CONFIGS:
-            path = os.path.join(folder, config + ".jsonl")
-            if not os.path.exists(path):
-                continue
-            s = summarize(load(path))
+        runs = {c: load(os.path.join(folder, c + ".jsonl")) for c in CONFIGS
+                if os.path.exists(os.path.join(folder, c + ".jsonl"))}
+        if not runs:
+            continue
+        # fair comparison: only tasks that every config of this dataset has finished
+        common = set.intersection(*({r["tid"] for r in rows} for rows in runs.values()))
+        if not common:
+            continue
+        for config, rows in runs.items():
+            s = summarize([r for r in rows if r["tid"] in common])
             if config == "baseline":
                 base_tokens = s["input_tokens"]
             s["token_saving_vs_baseline"] = (1 - s["input_tokens"] / base_tokens) if base_tokens else None

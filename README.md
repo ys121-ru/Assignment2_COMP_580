@@ -85,9 +85,12 @@ python3 summarize.py
 ```
 
 - `--limit N` runs only the first N tasks (for a quick test).
+- `--rpm N` keeps model calls under N requests per minute (free tier). A rate-limit error waits 60 s
+  and retries; that waiting is recorded as `wait_s` and excluded from `seconds`.
 - Tasks run in stream order (`seq`), so a task can reuse the verified answer of an earlier task.
-- If the API fails (for example a quota limit), `run.py` stops instead of recording a fake failure;
-  rerun that configuration.
+- If the API fails (for example a free-tier quota limit), `run.py` stops instead of recording a fake
+  failure. Rerunning the same command resumes after the last recorded task (the task-reuse index is
+  rebuilt from the recorded verified answers); `--fresh` starts that configuration over.
 
 Each run writes `results/<dataset>/<config>.jsonl`, one line per task: `pass`, `reused`,
 `tool_calls`, `requests`, `input_tokens`, `output_tokens`, `seconds` (end to end, including
